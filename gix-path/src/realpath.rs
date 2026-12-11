@@ -44,6 +44,16 @@ pub(crate) mod function {
     /// the CWD from the operating system independently.
     /// Virtual drive prefixes created with `subst`, such as `1:` or `ä:`, are recognized too.
     pub fn realpath_opts(path: &Path, cwd: &Path, max_symlinks: u8) -> Result<PathBuf> {
+        realpath_opts_visit_symlinks(path, cwd, max_symlinks, |_| Ok(()))
+    }
+
+    /// Like [`realpath_opts()`], calling `visit_symlink` on each symlink before following its target.
+    pub fn realpath_opts_visit_symlinks(
+        path: &Path,
+        cwd: &Path,
+        max_symlinks: u8,
+        mut visit_symlink: impl FnMut(&Path) -> Result<()>,
+    ) -> Result<PathBuf> {
         if path.as_os_str().is_empty() {
             bail!(validation("Empty is not a valid path"));
         }
@@ -125,6 +135,7 @@ pub(crate) mod function {
                             )));
                         }
                         let mut link_destination = std::fs::read_link(real_path.as_path()).or_error()?;
+                        visit_symlink(&real_path)?;
                         if link_destination.is_absolute() {
                             // pushing absolute path to real_path resets it to the pushed absolute path
                         } else {
