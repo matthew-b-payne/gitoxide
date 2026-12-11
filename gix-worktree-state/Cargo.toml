@@ -22,7 +22,7 @@ sha256 = ["gix-index/sha256"]
 
 [dependencies]
 gix-trace = { version = "^0.3.2", path = "../gix-trace" }
-gix-utils = { version = "^0.5.3", path = "../gix-utils", features = ["interrupt", "progress"] }
+gix-utils = { version = "^0.5.3", path = "../gix-utils", features = ["bstr", "interrupt", "progress"] }
 gix-parallel = { version = "^0.50.2", path = "../gix-parallel" }
 gix-worktree = { version = "^0.60.0", path = "../gix-worktree", default-features = false, features = ["attributes"] }
 gix-index = { version = "^0.59.0", path = "../gix-index" }

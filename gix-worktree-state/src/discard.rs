@@ -1,5 +1,6 @@
 use std::{
-    collections::BTreeSet,
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
     fs, io,
     path::{Path, PathBuf},
 };
@@ -19,7 +20,8 @@ use gix_utils::progress::Discard;
 /// relative to that root. `objects` supplies the blobs needed to restore entries and resolve attributes.
 ///
 /// Selected paths must be disjoint from every collapsed sparse directory. Each path in `restore`
-/// must have a stage-zero entry for a regular file or symlink in `index`.
+/// must have a stage-zero entry for a regular file or symlink in `index`. Restore destinations must
+/// be distinct under the filesystem's case and Unicode normalization rules.
 /// Each path in `remove` must be absent from `index`. Missing worktree files are ignored during
 /// removal, and the caller is responsible for determining which paths are safe to remove.
 ///
@@ -40,6 +42,7 @@ pub fn discard<Find>(
 where
     Find: gix_object::Find + Send + Clone,
 {
+    reject_aliased_restores(restore, options.fs)?;
     if let Some(path) = index.path_overlapping_sparse_directory(
         restore.iter().chain(remove).copied(),
         options.fs.ignore_case,
@@ -108,6 +111,45 @@ where
                 "Could not restore {:?} during discard",
                 collision.path
             )));
+        }
+    }
+    Ok(())
+}
+
+fn reject_aliased_restores(restore: &[&BStr], fs: gix_fs::Capabilities) -> Result<()> {
+    if !fs.ignore_case && !fs.precompose_unicode {
+        return Ok(());
+    }
+    let mut paths = BTreeMap::new();
+    for &path in restore {
+        let mut key = Cow::Borrowed(path);
+        if fs.precompose_unicode {
+            key = gix_utils::str::precompose_bstr(key);
+        }
+        if fs.ignore_case {
+            if let Ok(path) = key.to_str()
+                && !path.is_ascii()
+            {
+                key = Cow::Owned(path.to_uppercase().into());
+            } else if key.iter().any(u8::is_ascii_lowercase) {
+                key.to_mut().make_ascii_uppercase();
+            }
+        }
+        if let Some(previous) = paths.insert(key, path)
+            && previous != path
+        {
+            bail!(validation(format!(
+                "Discard restore paths {previous:?} and {path:?} alias on disk"
+            )));
+        }
+    }
+    for (key, &path) in &paths {
+        for end in key.find_iter(b"/") {
+            if let Some(parent) = paths.get(key[..end].as_bstr()) {
+                bail!(validation(format!(
+                    "Discard restore paths {parent:?} and {path:?} conflict on disk"
+                )));
+            }
         }
     }
     Ok(())

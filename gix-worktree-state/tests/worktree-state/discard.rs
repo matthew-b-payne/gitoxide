@@ -3,6 +3,49 @@ use std::fs;
 use gix_testtools::{Creation, TestResult, scripted_fixture_writable_with_args, tempfile::TempDir};
 use gix_worktree_state::{checkout::Options, discard};
 
+#[test]
+fn aliased_restore_destinations_are_rejected_before_writing() -> TestResult {
+    use gix_index::entry::{Flags, Mode};
+
+    for (first, second, precompose) in [("name", "NAME", false), ("café", "CAFE\u{301}", true)] {
+        let (fixture, mut index, objects, mut options) = fixture("full-index")?;
+        options.fs.ignore_case = true;
+        options.fs.precompose_unicode = precompose;
+        let blob_id = index
+            .entry_by_path("restore".into())
+            .expect("fixture stages restore")
+            .id;
+        for path in [first, second] {
+            index.dangerously_push_entry(Default::default(), blob_id, Flags::empty(), Mode::FILE, path.into());
+        }
+        index.sort_entries();
+
+        let err = discard(
+            &mut index,
+            fixture.path(),
+            objects,
+            &["restore".into(), first.into(), second.into()],
+            &[],
+            options,
+        )
+        .expect_err("both index paths refer to the same destination");
+        assert!(
+            err.to_string().contains("alias on disk"),
+            "a collision is reported: {err}"
+        );
+        assert_eq!(
+            fs::read(fixture.path().join("restore"))?,
+            b"edited",
+            "preflight precedes any restore"
+        );
+        assert!(
+            !fixture.path().join(first).try_exists()?,
+            "preflight precedes file creation"
+        );
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn replacement_uses_the_indexed_executable_mode_and_umask() -> TestResult {
