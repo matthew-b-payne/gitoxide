@@ -378,7 +378,7 @@ fn optional_extensions_can_be_selected_independently() {
                 assert_eq!(
                     extensions.should_write(*b"REUC"),
                     None,
-                    "unsupported extensions cannot be selected"
+                    "Given does not select resolve-undo records"
                 );
             }
         }
@@ -748,6 +748,14 @@ fn compare_states(actual: &State, actual_version: Version, expected: &State, opt
         "entry count mismatch in {fixture:?}",
     );
     assert_eq!(actual.entries(), expected.entries(), "entries mismatch in {fixture:?}");
+    assert_eq!(
+        actual.resolve_undo(),
+        options
+            .extensions
+            .should_write(extension::resolve_undo::SIGNATURE)
+            .and_then(|_| expected.resolve_undo()),
+        "resolve-undo stages mismatch in {fixture:?}"
+    );
     assert_eq!(
         actual.path_backing(),
         expected.path_backing(),
