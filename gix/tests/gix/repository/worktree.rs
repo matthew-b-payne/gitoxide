@@ -2761,6 +2761,12 @@ mod remove {
             canonical,
             "canonical, verbatim, and short Windows names identify the same registered worktree"
         );
+        let detour = destinations.path().join("missing/../topic");
+        assert_eq!(
+            repo.prepare_remove_worktree(&detour)?.base().canonicalize()?,
+            canonical,
+            "Windows exact lookup resolves a detour through a missing component"
+        );
         target.remove(Force::Never, gix::progress::Discard)?;
         assert!(
             !destination.exists(),
