@@ -2,34 +2,33 @@
 set -eu -o pipefail
 
 # Git is a reference, not the specification for known bugs. Each intentional difference
-# below names its derivation and regression test. GIX_DIFF records signed seconds relative
-# to an accepted Git date; GIX_VALUE records an independently derived timestamp (also when
-# Git rejects it); GIX_REJECT checks that invalid/unsupported input is rejected.
+# below names its derivation. GIX_DIFF records signed seconds relative to an accepted Git date.
+# GIX_VALUE records an independently derived timestamp and optionally an offset in seconds.
+# GIX_REJECT checks that invalid or unsupported input is rejected.
 
 # Keep local-timezone fallbacks reproducible on every machine.
 export TZ=UTC
 
-git init
+git init --quiet --template=
 
 function baseline() {
     local test_date="$1" # first argument is the date to test
-    local test_name="$2" # format name, or GIX_DIFF:<seconds> for an intentional timestamp difference
+    local test_name="$2" # format name or an intentional-difference marker
 
     # Use Git's strict date parser, as commit dates must not fall back to approxidate.
-    local status=0 ident seconds
-    ident=$(GIT_AUTHOR_DATE="$test_date" git var GIT_AUTHOR_IDENT) || status="$?"
+    local status=0 ident
+    ident=$(GIT_AUTHOR_DATE="$test_date" git var GIT_AUTHOR_IDENT 2>/dev/null) || status="$?"
 
     {
       echo "$test_date"
       echo "$test_name"
       echo "$status"
       if [ "$status" = 0 ]; then
-        seconds="${ident##*> }"
-        echo "${seconds% *}"
+        echo "${ident##*> }"
       else
         echo '-1'
       fi
-      echo ''
+      echo "${3:-}"
     } >> baseline.git
 }
 
@@ -40,15 +39,21 @@ function baseline_relative() {
     local test_name="$2" # second argument is the format name (usually empty for relative dates)
     local now="${3:-1000000000}" # case-specific reference time, recorded as the fifth field
 
-    local status=0
-    GIT_TEST_DATE_NOW="$now" git -c section.key="$test_date" config --type=expiry-date section.key || status="$?"
+    local status=0 seconds
+    if [[ "$test_date" = now ]]; then
+        # The expiry parser treats `now` as an alias for its maximum timestamp.
+        seconds=$(GIT_TEST_DATE_NOW="$now" git rev-parse --since=now)
+        seconds=${seconds#--max-age=}
+    else
+        seconds=$(GIT_TEST_DATE_NOW="$now" git -c section.key="$test_date" config --type=expiry-date section.key 2>/dev/null) || status="$?"
+    fi
 
     {
       echo "$test_date"
       echo "$test_name"
       echo "$status"
       if [ "$status" = 0 ]; then
-        GIT_TEST_DATE_NOW="$now" git -c section.key="$test_date" config --type=expiry-date section.key
+        echo "$seconds"
       else
         echo '-1'
       fi
@@ -121,7 +126,9 @@ baseline 'February 14 2008 20:30:45 CET' ''
 baseline 'Feb 14 2008 20:30:45CET' ''
 baseline 'Feb 14 20:30:45CET 2008' ''
 baseline 'Feb 14 20:30:45.123CET 2008' ''
-TZ=America/New_York baseline_relative 'February 14 2008 20:30:45 UT' '' 1251660000
+# RFC 2822's UT designator means UTC in every date layout. Git falls back to the local zone.
+TZ=America/New_York baseline_relative 'February 14 2008 20:30:45 UT' 'GIX_VALUE:1203021045 0' 1251660000
+TZ=America/New_York baseline_relative 'Thu, 14 Feb 2008 20:30:45 UT' 'GIX_VALUE:1203021045 0' 1251660000
 TZ=America/New_York baseline_relative 'March 10 2024 02:30:00' '' 1710055800
 baseline 'February 14 2008 20:30:45 Z' ''
 baseline 'February 14 2008 20:30:45 +2359' ''
@@ -237,14 +244,11 @@ baseline '2016-06-15T16:13:20+02:00' 'ISO8601_STRICT'  # from git t0006
 baseline '1970-01-01 00:00:00 Z' ''
 
 # Compact ISO8601 formats from git t0006 (YYYYMMDDTHHMMSS)
-# Intentional extension across Git versions: complete compact clocks name unambiguous
-# instants, even on hosts where Git rejects them. Derive these from February 14, 2008 UTC.
-# See compact_iso8601's full_format, with_colons_in_time, hour_minute_only and hour_only tests.
-baseline '20080214T20:30:45' 'GIX_VALUE:1203021045'
-baseline '20080214T203045' 'GIX_VALUE:1203021045'
-baseline '20080214T2030' 'GIX_VALUE:1203021000'
-baseline '20080214T20' 'GIX_VALUE:1203019200'
-baseline '20080214T203045-04:00' ''
+for date in '20080214T20:30:45' '20080214T20:30' '20080214T20' '20080214T203045' \
+            '20080214T2030' '20080214T000000.20' '20080214T00:00:00.20' \
+            '20080214T203045-04:00' '20080214T203045 -04:00' '20080214T203045.019-04:00'; do
+    baseline "$date" ''
+done
 
 # Short compact times must split off the timezone after HHMM or HH.
 baseline '20080214T2030-04:00' ''
@@ -265,6 +269,9 @@ baseline '20080229T240000.000  -0530' ''
 # An offset alone supplies no clock to roll over.
 baseline '2008-02-29T+24:00' ''
 baseline '20080229T+24:00' ''
+# The T separator requires a clock, including when approxidate can infer a clock.
+baseline_relative '2008-02-14Tmissing' 'GIX_REJECT' 1251660000
+baseline_relative '20080214Tmissing' 'GIX_REJECT' 1251660000
 # The date and end-of-day clock require a separator.
 baseline '2008-02-2924:00:00 -0530' ''
 # Intentional rejection: Git normalizes overflowing clocks or dates and discards
@@ -314,6 +321,66 @@ baseline 'Thu, 14 Feb 2008 20:30:45 UT' ''
 baseline '1970-01-01 00:00:00 +0000' ''
 baseline '1970-01-01 01:00:00 +0100' ''
 baseline '1970-01-02 00:00:00 +1100' ''
+
+# The remaining parse_date_basic cases from t0006-date.sh at 566b6997dd4.
+for date in '2008' '2008-02' '2008-02-14 20:30:45' '1970-01-01 00:00:00' \
+            '1970-01-01 00:00:00 +00' '1970-01-01 00:00:00 -01' '1970-01-01 01:00:00 +01' \
+            '1970-01-02 00:00:00 +11' '@100000000 +0000' \
+            '2099-12-31 23:59:59' '2099-12-31 23:59:59 +00' '2099-12-31 23:59:59 Z' \
+            '2099-12-31 23:59:59 +01' '2099-12-31 22:59:59 -01' '2099-12-30 00:00:00 -11' \
+            '2100-00-00 00:00:00' '2100-00-00 00:00:00 +00' '2100-00-00 00:00:00 Z' \
+            '2100-00-00 00:00:00 -11' '2100-00-00 00:00:00 +11'; do
+    baseline "$date" ''
+done
+# In February 2008 New York and EST5 both used -0500.
+TZ=EST5 baseline '2008-02-14 20:30:45' '' '1251660000 America/New_York'
+# An explicitly supplied malformed offset is an error even when Git ignores it and uses the local zone.
+for offset in '-5' '-5:' '-:30' '--0500' '+-0500' '- 0500' '+05::00' '+0260'; do
+    baseline "2008-02-14 20:30:45 $offset" 'GIX_REJECT'
+done
+# Use the signed civil instant, including offsets that take the UTC date outside Git's 1970–2099 range.
+baseline '1970-01-01 00:00:00 +01' 'GIX_VALUE:-3600 3600'
+baseline '1970-01-01 00:00:00 +11' 'GIX_VALUE:-39600 39600'
+baseline '1970-01-01 00:59:59 +01' 'GIX_VALUE:-1 3600'
+baseline '1970-01-01 01:00:00 +11' 'GIX_VALUE:-36000 39600'
+for zone in '' ' +00' ' Z'; do
+    baseline "1969-12-31 23:59:59$zone" 'GIX_VALUE:-1 0'
+done
+baseline '1969-12-31 23:59:59 +11' 'GIX_VALUE:-39601 39600'
+baseline '1969-12-31 23:59:59 -11' 'GIX_VALUE:39599 -39600'
+baseline '2099-12-31 23:59:59 -01' 'GIX_VALUE:4102448399 -3600'
+baseline '2099-12-31 23:59:59 -11' 'GIX_VALUE:4102484399 -39600'
+baseline '2099-12-31 23:00:00 -01' 'GIX_VALUE:4102444800 -3600'
+baseline '2008-02-14' 'GIX_VALUE:1202947200 0' # Reference-free dates use midnight UTC.
+# An integral epoch with a raw offset is unambiguous and needs no @ in gix-date.
+baseline '99999999 +0000' 'GIX_VALUE:99999999 0'
+
+# Exercise the token grammar beyond fixed layouts and check both the instant and the offset.
+for date in '20:30:45 14 Feb 2008 -0500' '20:30:45 -0500 02/14/2008' \
+            '2008-02-14 +0530 20:30:45' '14 Thursday Feb 2008 20:30:45 -0500' \
+            '20080214 203045 -0400' '20080214 20:30:45 -0400' \
+            '2008-2-4 2:3:4 -0500' '14Feb 2008 20:30:45 -0500' '2008-02-14 20:30:45 MES' \
+            '2008-02-14 20:30:45 CEST GST' '2008-02-14 20:30:45 CET +0300' \
+            '2008-02-14 20:30:45 +0300 CET' '1234567890 CET' '1234567890 -05' '1234567890 0500'; do
+    baseline "$date" ''
+done
+# Adjacent month and day tokens work in complete dates as well as in relative dates.
+baseline 'February14 2008 20:30:45 +0000' 'GIX_VALUE:1203021045 0'
+# A reduced clock still gives an unambiguous local time when whitespace replaces T.
+baseline '2008-02-14 2030-0400' 'GIX_VALUE:1203035400 -14400'
+# A full calendar date plus a meridian is also unambiguous, even without a reference.
+baseline '2008-02-14 11am +0200' 'GIX_VALUE:1202979600 7200'
+# The complete date is resolved before relative parsing can override its offset.
+baseline '2008-02-14 20:30:45 -0500 1 day ago' ''
+baseline '14 Feb 2008 20:30:45 -0500 today' ''
+# Words inside a textual date's comment are metadata. Git parses April as the month.
+baseline 'Thu, 14 Feb 2008 20:30:45 -0500 (April)' 'GIX_VALUE:1203039045 -18000'
+baseline 'Thu, 14 Feb (comment (April)) 2008 20:30:45 -0500' 'GIX_VALUE:1203039045 -18000'
+# ISO orders the month before the day. A bad month cannot move a date into February.
+baseline '2008-14-02 20:30:45 +0000' 'GIX_REJECT'
+# An explicit year and clock do not depend on when the parser runs. Git applies a
+# wall-clock-dependent future cutoff when it encounters a year-last date after a clock.
+baseline '20:30:45 02/14/2099 +0000' 'GIX_VALUE:4074784245 0'
 
 # DEFAULT format (Git's default): "Day Mon D HH:MM:SS YYYY +/-ZZZZ"
 baseline 'Thu Sep 04 2022 10:45:06 -0400' '' # cannot round-trip, incorrect day-of-week
@@ -379,6 +446,32 @@ baseline '-1000 +0100' 'GIX_VALUE:-1000'
 # RELATIVE DATE FORMATS from git t0006
 # ============================================================================
 # These tests use GIT_TEST_DATE_NOW=1000000000 (Sun Sep 9 01:46:40 UTC 2001)
+
+# The remaining approxidate cases from t0006-date.sh at 566b6997dd4.
+for date in now yesterday '5 seconds ago' 5.seconds.ago 10.minutes.ago 3.days.ago 3.weeks.ago \
+            3.months.ago 2.years.3.months.ago '10am noon' 'January 5th yesterday' 'last tuesday' \
+            '06/05/2009' '06.05.2009' 'Jun 6, 5AM' '5AM Jun 6' '@2000 +0000'; do
+    baseline_relative "$date" '' 1251660000
+done
+baseline_relative 'January 5th yesterday' '' 1251832800 # Reference advanced by two days.
+# gix-date treats the same raw date as an epoch with or without a reference time.
+baseline_relative '2000 +0000' 'GIX_VALUE:2000 0' 1251660000
+
+# The shared numeric grammar keeps dates together when applying clocks and durations.
+for date in '6/5' '5.6' '14/02' '10/1' '2008-02' '5 2008 June 5pm' '2008-02-14 11am' \
+            '2008-02-14 noon' '2008-02-14 2 days ago' '3:00 -0500'; do
+    baseline_relative "$date" '' 1251660000
+done
+# Once a date is known, Git drops .3 as a fraction. A following unit makes it a count.
+baseline_relative '2008-02-14 12:34:56.3 days ago' 'GIX_DIFF:-259200' 1251660000
+baseline_relative '20080214T123456.3 days ago' 'GIX_DIFF:-259200' 1251660000
+# A valid month/day keeps those roles when its next occurrence is too far ahead.
+# As with a named month, infer the previous year. Git reinterprets 22 as the year 2022.
+baseline_relative '12/22' 'GIX_VALUE:1229973600 0' 1251660000
+# February 29 requires a leap year, including when the year comes from the reference.
+baseline_relative '2/29' 'GIX_REJECT' 1251660000
+# The explicit unit makes this a count, even when the number meets the epoch threshold.
+baseline_relative '100000000 seconds ago' 'GIX_VALUE:1151660000 0' 1251660000
 
 # Named
 # Expiry-date treats `now` as a sentinel. `today` requires Git 2.55 (covered below).
@@ -689,6 +782,13 @@ done
 # Git 2.55 introduced `today` with a midnight default. Probe the behavior rather
 # than the version to accommodate backports; pinned unit tests cover older hosts.
 if GIT_TEST_DATE_NOW=1251660000 git -c section.key=today config --type=expiry-date section.key 2>/dev/null | grep -qx '1251590400'; then
+    # Git's t0006 cases with adjusted reference times and explicitly assigned days.
+    baseline_relative 'noon today' '' 1251789600 # Reference advanced by 36 hours.
+    for date in 'noon yesterday' 'last Friday at noon' 'tea last saturday' 'January 5th noon pm'; do
+        baseline_relative "$date" '' 1251616800 # Reference moved back 12 hours.
+    done
+    baseline_relative 'January 5th today pm' '' 1251660000
+    baseline_relative 'Jan 5 today' '' 1251660000
     # Intentional difference: midnight stays on the requested day, ignoring Git's stale DST flag.
     TZ=America/New_York baseline_relative today 'GIX_DIFF:3600' 1710055800
     for now in 1251616800 1251660000; do

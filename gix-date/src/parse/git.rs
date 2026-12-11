@@ -1,63 +1,498 @@
+//! The token grammar shared by Git's parse_date_basic() and approxidate() in date.c.
+
+use gix_error::{OptionExt, Result, ResultExt, bail, validation};
+use jiff::{
+    ZonedDateTime,
+    civil::{Date, DateTime, Time as CivilTime},
+    fmt::strtime,
+    tz::{AmbiguousOffset, Offset, TimeZone},
+};
+
 use crate::Time;
-use jiff::{SignedDuration, ZonedDateTime, civil::Date};
 
-/// Resolve Git's timezone abbreviations before RFC 2822 can treat an unfamiliar name as UTC.
-pub(super) fn normalize_named_timezone(input: &str) -> Option<String> {
-    let input = input.trim_end();
-    let name_start = input.bytes().rposition(|byte| !byte.is_ascii_alphabetic())? + 1;
-    let (date, name) = input.split_at(name_start);
-    let date = date.trim_end();
-    let hours = named_timezone_hours(name)?;
-    Some(format!("{date} {hours:+03}00"))
+pub(super) fn absolute(input: &str, now: Option<&ZonedDateTime>) -> Result<Option<Time>> {
+    let (mut year, mut month, mut day) = (None, None, None);
+    let (mut clock, mut offset, mut epoch) = (None::<Clock>, None, None);
+    let (mut iso_clock, mut compact_date, mut numeric_date) = (false, false, false);
+    let mut relative_hint = false;
+    let mut tokens = Tokens(input);
+    while let Some(token) = tokens.next() {
+        match token {
+            Token::UnmatchedComment => bail!(validation("Unmatched date comment delimiter")),
+            Token::Word(word) => {
+                tokens.reject_future_direction(word)?;
+                if let Some(value) = month_name(word) {
+                    month = Some(value);
+                } else if let Some(value) = named_offset(word) {
+                    offset.get_or_insert(value);
+                } else if let Some(pm) = meridian(word) {
+                    let Some(value) = clock else { return Ok(None) };
+                    value.check_meridian_hour()?;
+                    clock = Some(value.meridian(pm));
+                } else if super::relative::is_special(word) {
+                    relative_hint = true;
+                } else if word.eq_ignore_ascii_case("t") && year.is_some() && month.is_some() && day.is_some() {
+                    tokens.require_clock()?;
+                    iso_clock = true;
+                }
+            }
+            Token::Offset(value) => offset = Some(parse_offset(value)?),
+            Token::Number(digits) => {
+                if !iso_clock && let Some(date) = tokens.date(digits, None)? {
+                    if date.year.is_none() {
+                        return Ok(None);
+                    }
+                    (year, month, day) = (date.year, date.month, Some(date.day));
+                    numeric_date = true;
+                    iso_clock = tokens.take_attached_iso_separator()?;
+                    continue;
+                }
+                // A duration takes precedence over an epoch or compact clock guess. A weekday
+                // can also follow an ordinary date field, as in `14 Thursday Feb 2008`.
+                if !iso_clock
+                    && !tokens.0.starts_with(':')
+                    && tokens.next_word().is_some_and(|word| {
+                        super::relative::is_unit(word) && (weekday(word).is_none() || digits.len() >= 9)
+                    })
+                {
+                    relative_hint = true;
+                    continue;
+                }
+                let compact_clock = iso_clock || digits.len() == 6 || (numeric_date && clock.is_none());
+                if let Some((value, count)) = tokens.clock(digits, compact_clock)? {
+                    if count.is_some() {
+                        return Ok(None);
+                    }
+                    clock = Some(value);
+                    iso_clock = false;
+                    continue;
+                }
+                if iso_clock {
+                    bail!(validation("Invalid ISO clock after T"));
+                }
+                let number = digits
+                    .parse::<i64>()
+                    .or_raise(|| validation("Date number is out of range"))?;
+                if number >= 100_000_000 && year.is_none() && month.is_none() && day.is_none() && clock.is_none() {
+                    epoch = Some(number);
+                } else if digits.len() == 8 {
+                    let date = DateParts::compact(number)?;
+                    (year, month, day) = (date.year, date.month, Some(date.day));
+                    compact_date = true;
+                    numeric_date = true;
+                    iso_clock = tokens.take_attached_iso_separator()?;
+                } else if digits.len() == 4 {
+                    if number <= 1400 && (epoch.is_some() || year.is_some()) {
+                        // Git also recognizes unsigned HHMM when a year or an epoch is already known.
+                        let minutes = number % 100;
+                        if minutes >= 60 {
+                            bail!(validation("Invalid timezone minutes"));
+                        }
+                        offset.get_or_insert(
+                            Offset::from_seconds((number / 100 * 3600 + minutes * 60) as i32).or_error()?,
+                        );
+                    } else if year.replace(number as i16).is_some() {
+                        return Ok(None);
+                    }
+                } else if digits.len() <= 2 && (1..=31).contains(&number) && day.is_none() {
+                    day = Some(number as i8);
+                } else if digits.len() == 2 && year.is_none() && (day.is_some() || number >= 70) {
+                    year = calendar_year(digits);
+                } else if digits.len() <= 2 && (1..=12).contains(&number) && month.is_none() {
+                    month = Some(number as i8);
+                } else {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+    if let Some(seconds) = epoch {
+        return Ok(Some(Time::new(seconds, offset.unwrap_or(Offset::UTC).seconds())));
+    }
+    let (Some(year), Some(month)) = (year, month) else {
+        return Ok(None);
+    };
+    if clock.is_none() && (relative_hint || compact_date || !numeric_date) {
+        return Ok(None);
+    }
+    if numeric_date && input.contains(['(', ')']) {
+        bail!(validation("Unsupported annotation on numeric date"));
+    }
+    // A textual month and year with a clock default to the first, instead of Git's unset day.
+    let date = Date::new(year, month, day.unwrap_or(1)).or_raise(|| validation("Invalid calendar date"))?;
+    let utc = TimeZone::UTC;
+    let zone = now.map_or(&utc, ZonedDateTime::time_zone);
+    if let Some(clock) = clock {
+        let datetime = clock.on(date)?;
+        let offset = offset.unwrap_or_else(|| match zone.to_ambiguous_timestamp(datetime).offset() {
+            AmbiguousOffset::Unambiguous { offset } => offset,
+            AmbiguousOffset::Gap { before, .. } | AmbiguousOffset::Fold { before, .. } => before,
+        });
+        // Keep the entered clock and the corresponding offset even in a gap.
+        let timestamp = offset.to_timestamp(datetime).or_error()?;
+        return Ok(Some(Time::new(timestamp.as_second(), offset.seconds())));
+    }
+    let clock = now.map_or(CivilTime::MIN, ZonedDateTime::time);
+    let datetime = date.at(clock.hour(), clock.minute(), clock.second(), 0);
+    let zoned = datetime
+        .to_zoned_datetime(offset.map_or_else(|| zone.clone(), Offset::to_time_zone))
+        .or_error()?;
+    Ok(Some(Time::new(zoned.timestamp().as_second(), zoned.offset().seconds())))
 }
 
-fn named_timezone_hours(name: &str) -> Option<i32> {
-    // Keep the historical meanings from Git's `date.c::timezone_names`, including daylight time.
-    Some(match name.to_ascii_uppercase().as_str() {
-        "IDLW" => -12,
-        "NT" => -11,
-        "CAT" | "HST" => -10,
-        "HDT" | "YST" => -9,
-        "YDT" | "PST" => -8,
-        "PDT" | "MST" => -7,
-        "MDT" | "CST" => -6,
-        "CDT" | "EST" => -5,
-        "EDT" => -4,
-        "AST" => -3,
-        "ADT" => -2,
-        "WAT" => -1,
-        "GMT" | "UTC" | "Z" | "WET" => 0,
-        "BST" | "CET" | "MET" | "MEWT" | "FWT" => 1,
-        "MEST" | "CEST" | "MESZ" | "FST" | "EET" => 2,
-        "EEST" => 3,
-        "WAST" => 7,
-        "WADT" | "CCT" => 8,
-        "JST" => 9,
-        "EAST" | "GST" => 10,
-        "EADT" => 11,
-        "NZT" | "NZST" | "IDLE" => 12,
-        "NZDT" => 13,
-        _ => return None,
-    })
+pub(super) enum Token<'a> {
+    Word(&'a str),
+    Number(&'a str),
+    Offset(&'a str),
+    UnmatchedComment,
 }
 
-/// Parse Git-style flexible date formats that aren't covered by standard strptime:
-/// - Complete textual dates: `February 14th, 2008 20:30:45 -0500`
-/// - Numeric dates with dots or slashes and a clock: `2008.02.14 20:30:45`, `02/14/08 20:30:45`
-/// - Compact ISO8601: `20080214T203045`, `20080214T20:30:45`, `20080214T2030`, `20080214T20`
-/// - Z suffix for UTC: `1970-01-01 00:00:00 Z`
-/// - 2-digit hour offset: `2008-02-14 20:30:45 -05`
-/// - Colon-separated offset: `2008-02-14 20:30:45 -05:00`
-/// - Subsecond precision (ignored): `20080214T203045.019-04:00`
-pub fn parse_git_date_format(input: &str, now: Option<&ZonedDateTime>) -> Option<Time> {
-    parse_numeric_date_with_clock(input, now)
-        .or_else(|| parse_textual_date(input, now))
-        .or_else(|| parse_compact_iso8601(input, now))
-        .or_else(|| parse_flexible_iso8601(input, now))
+#[derive(Clone, Copy)]
+pub(super) struct Tokens<'a>(pub(super) &'a str);
+
+impl<'a> Iterator for Tokens<'a> {
+    type Item = Token<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            self.0 = self
+                .0
+                .trim_start_matches(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '+' | '-' | '(' | ')'));
+            match *self.0.as_bytes().first()? {
+                b'0'..=b'9' => return Some(Token::Number(self.take(u8::is_ascii_digit))),
+                b'a'..=b'z' | b'A'..=b'Z' => return Some(Token::Word(self.take(u8::is_ascii_alphabetic))),
+                b'(' if self.skip_comment() => {}
+                b'(' => return Some(Token::UnmatchedComment),
+                b')' => {
+                    self.0 = &self.0[1..];
+                    return Some(Token::UnmatchedComment);
+                }
+                _ => {
+                    let input = self.0;
+                    self.take(|b| matches!(b, b'+' | b'-'));
+                    self.0 = self.0.trim_start();
+                    if !self.take(|b| b.is_ascii_digit() || *b == b':').is_empty() {
+                        return Some(Token::Offset(&input[..input.len() - self.0.len()]));
+                    }
+                }
+            }
+        }
+    }
 }
 
-/// Git accepts case-insensitive month-name prefixes of at least three letters.
-pub(super) fn month_name(input: &str) -> Option<i8> {
+impl<'a> Tokens<'a> {
+    fn skip_comment(&mut self) -> bool {
+        let mut depth = 0;
+        let mut bytes = self.0.bytes().enumerate();
+        while let Some((index, byte)) = bytes.next() {
+            match byte {
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        self.0 = &self.0[index + 1..];
+                        return true;
+                    }
+                }
+                b'\\' => {
+                    bytes.next();
+                }
+                _ => {}
+            }
+        }
+        self.0 = "";
+        false
+    }
+
+    fn take(&mut self, predicate: impl FnMut(&u8) -> bool) -> &'a str {
+        let len = self.0.as_bytes().iter().copied().take_while(predicate).count();
+        let (word, rest) = self.0.split_at(len);
+        self.0 = rest;
+        word
+    }
+
+    pub(super) fn next_word(mut self) -> Option<&'a str> {
+        match self.next()? {
+            Token::Word(word) => Some(word),
+            _ => None,
+        }
+    }
+
+    pub(super) fn require_clock(self) -> Result<()> {
+        if !self.0.trim_start().as_bytes().first().is_some_and(u8::is_ascii_digit) {
+            bail!(validation("Missing ISO clock after T"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn take_attached_iso_separator(&mut self) -> Result<bool> {
+        let Some(rest) = self.0.strip_prefix(['T', 't']) else {
+            return Ok(false);
+        };
+        self.0 = rest;
+        self.require_clock()?;
+        Ok(true)
+    }
+
+    pub(super) fn reject_future_direction(self, word: &str) -> Result<()> {
+        if word.eq_ignore_ascii_case("from") && self.next_word().is_some_and(|word| word.eq_ignore_ascii_case("now")) {
+            bail!(validation("Future relative dates are unsupported"));
+        }
+        Ok(())
+    }
+
+    /// A delimiter belongs to a numeric field only when it immediately precedes a digit.
+    fn number_after(&mut self, separator: u8) -> Option<&'a str> {
+        let [first, second, ..] = self.0.as_bytes() else {
+            return None;
+        };
+        if *first != separator || !second.is_ascii_digit() {
+            return None;
+        }
+        self.0 = &self.0[1..];
+        Some(self.take(u8::is_ascii_digit))
+    }
+
+    /// Parse Git's numeric dates, keeping the calendar together in both passes.
+    pub(super) fn date(&mut self, first: &str, reference: Option<Date>) -> Result<Option<DateParts>> {
+        let Some(separator @ (b'-' | b'/' | b'.')) = self.0.as_bytes().first().copied() else {
+            return Ok(None);
+        };
+        let mut end = *self;
+        let Some(second) = end.number_after(separator) else {
+            return Ok(None);
+        };
+        let third = end.number_after(separator);
+        if third.is_none() && (first.len() >= 4 || second.len() >= 4) {
+            // Approxidate reads `2008-02` as a year and day in the reference month.
+            if reference.is_some()
+                && separator == b'-'
+                && first.len() == 4
+                && second.len() <= 2
+                && let Ok(day @ 1..=31) = second.parse::<i8>()
+                && !end.0.starts_with(':')
+            {
+                *self = end;
+                return Ok(Some(DateParts {
+                    year: calendar_year(first),
+                    month: None,
+                    day,
+                }));
+            }
+            return Ok(None);
+        }
+        if matches!(end.0.as_bytes().first(), Some(b'/' | b'.')) || (third.is_none() && end.0.starts_with('-')) {
+            bail!(validation("Invalid numeric date separators"));
+        }
+        let parts = DateParts::parse(first, second, third, separator, reference)
+            .ok_or_raise(|| validation("Invalid numeric date"))?;
+        *self = end;
+        Ok(Some(parts))
+    }
+
+    pub(super) fn clock(&mut self, digits: &str, compact: bool) -> Result<Option<(Clock, Option<&'a str>)>> {
+        let (hour, minute, second) = if self.0.starts_with(':') {
+            let minute = self
+                .number_after(b':')
+                .ok_or_raise(|| validation("Missing clock minutes"))?;
+            let second = if self.0.starts_with(':') {
+                self.number_after(b':')
+                    .ok_or_raise(|| validation("Missing clock seconds"))?
+            } else {
+                "0"
+            };
+            if self.0.starts_with(':') {
+                bail!(validation("Too many clock components"));
+            }
+            (digits, minute, second)
+        } else if compact {
+            match digits.len() {
+                2 => (digits, "0", "0"),
+                4 => (&digits[..2], &digits[2..], "0"),
+                6 => (&digits[..2], &digits[2..4], &digits[4..]),
+                _ => return Ok(None),
+            }
+        } else {
+            return Ok(None);
+        };
+        let fraction = if self.0.starts_with('.') {
+            Some(
+                self.number_after(b'.')
+                    .ok_or_raise(|| validation("Missing fractional seconds"))?,
+            )
+        } else {
+            None
+        };
+        let count = fraction.filter(|_| self.next_word().is_some_and(super::relative::is_unit));
+        if fraction.is_some() && count.is_none() {
+            let attached = self
+                .0
+                .chars()
+                .next()
+                .filter(|c| !c.is_whitespace() && !matches!(c, '+' | '-' | '(' | ','));
+            if attached.is_some_and(|c| !c.is_ascii_alphabetic())
+                || attached.is_some()
+                    && !self
+                        .next_word()
+                        .is_some_and(|word| named_offset(word).is_some() || meridian(word).is_some())
+            {
+                bail!(validation("Invalid fractional seconds"));
+            }
+        }
+        let component = |digits: &str| {
+            digits
+                .parse::<i8>()
+                .or_raise(|| validation("Clock component is out of range"))
+        };
+        let (hour, minute, second) = (component(hour)?, component(minute)?, component(second)?);
+        let end_of_day = hour == 24
+            && minute == 0
+            && second == 0
+            && fraction.is_none_or(|digits| count.is_some() || digits.bytes().all(|b| b == b'0'));
+        let time = CivilTime::new(if end_of_day { 0 } else { hour }, minute, second, 0)
+            .or_raise(|| validation("Invalid clock"))?;
+        Ok(Some((Clock { time, end_of_day }, count)))
+    }
+}
+
+pub(super) struct DateParts {
+    pub(super) year: Option<i16>,
+    pub(super) month: Option<i8>,
+    pub(super) day: i8,
+}
+
+impl DateParts {
+    pub(super) fn compact(number: i64) -> Result<Self> {
+        let date = Date::new(
+            (number / 10_000) as i16,
+            (number / 100 % 100) as i8,
+            (number % 100) as i8,
+        )
+        .or_raise(|| validation("Invalid compact calendar date"))?;
+        Ok(Self {
+            year: Some(date.year()),
+            month: Some(date.month()),
+            day: date.day(),
+        })
+    }
+
+    fn parse(first: &str, second: &str, third: Option<&str>, separator: u8, reference: Option<Date>) -> Option<Self> {
+        let a: i16 = first.parse().ok()?;
+        let b: i16 = second.parse().ok()?;
+        if let Some(third) = third {
+            let c: i16 = third.parse().ok()?;
+            let (year, m, d) = if first.len() == 4 || a > 31 {
+                (calendar_year(first)?, b, c)
+            } else if separator == b'.' {
+                (calendar_year(third)?, b, a)
+            } else {
+                (calendar_year(third)?, a, b)
+            };
+            let candidate = |month: i16, day: i16| Date::new(year, month.try_into().ok()?, day.try_into().ok()?).ok();
+            let date = candidate(m, d).or_else(|| {
+                // An ISO year-month-day spelling has a fixed field order.
+                (separator != b'-' || first.len() != 4)
+                    .then(|| candidate(d, m))
+                    .flatten()
+            })?;
+            return Some(Self {
+                year: Some(year),
+                month: Some(date.month()),
+                day: date.day(),
+            });
+        }
+
+        let (m, d) = if separator == b'.' { (b, a) } else { (a, b) };
+        let candidate = |month: i16, day: i16| {
+            ((1..=12).contains(&month) && (1..=31).contains(&day)).then_some(Self {
+                year: None,
+                month: Some(month as i8),
+                day: day as i8,
+            })
+        };
+        let (preferred, other) = (candidate(m, d), candidate(d, m));
+        if let (Some(reference), Some(preferred_date), Some(other_date)) = (reference, &preferred, &other) {
+            // Git tries the other ordering if the inferred date is more than ten days ahead.
+            let limit = reference.saturating_add(jiff::Span::new().days(10));
+            let is_near = |date: &Self| {
+                date.month
+                    .is_some_and(|month| Date::new(reference.year(), month, date.day).is_ok_and(|date| date <= limit))
+            };
+            if !is_near(preferred_date) && is_near(other_date) {
+                return other;
+            }
+        }
+        preferred.or(other)
+    }
+}
+
+fn calendar_year(digits: &str) -> Option<i16> {
+    let year = digits.parse().ok()?;
+    match (digits.len(), year) {
+        (4, year) => Some(year),
+        (_, 0..=69) => Some(2000 + year),
+        (_, 70..=99) => Some(1900 + year),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Clock {
+    pub(super) time: CivilTime,
+    end_of_day: bool,
+}
+
+impl From<CivilTime> for Clock {
+    fn from(time: CivilTime) -> Self {
+        Clock {
+            time,
+            end_of_day: false,
+        }
+    }
+}
+
+impl Clock {
+    pub(super) fn on(self, date: Date) -> Result<DateTime> {
+        let date = if self.end_of_day {
+            date.tomorrow().or_error()?
+        } else {
+            date
+        };
+        Ok(date.to_datetime(self.time))
+    }
+
+    pub(super) fn check_meridian_hour(self) -> Result<()> {
+        if !(1..=12).contains(&self.time.hour()) {
+            bail!(validation("AM/PM hours must lie in 1..=12"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn meridian(self, pm: bool) -> Self {
+        CivilTime::constant(
+            self.time.hour() % 12 + if pm { 12 } else { 0 },
+            self.time.minute(),
+            self.time.second(),
+            self.time.subsec_nanosecond(),
+        )
+        .into()
+    }
+}
+
+pub(super) fn meridian(word: &str) -> Option<bool> {
+    if word.eq_ignore_ascii_case("am") {
+        Some(false)
+    } else {
+        word.eq_ignore_ascii_case("pm").then_some(true)
+    }
+}
+
+fn name_prefix(word: &str, name: &str) -> bool {
+    name.get(..word.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(word))
+}
+
+pub(super) fn month_name(word: &str) -> Option<i8> {
     const MONTHS: [&str; 12] = [
         "January",
         "February",
@@ -72,23 +507,13 @@ pub(super) fn month_name(input: &str) -> Option<i8> {
         "November",
         "December",
     ];
-    if input.len() < 3 {
-        return None;
-    }
-    MONTHS
-        .iter()
-        .position(|name| {
-            name.get(..input.len())
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(input))
-        })
+    (word.len() >= 3)
+        .then(|| MONTHS.iter().position(|name| name_prefix(word, name)))
+        .flatten()
         .map(|index| index as i8 + 1)
 }
 
-/// Recognize complete textual dates without guessing missing fields from the current time.
-fn parse_textual_date(input: &str, now: Option<&ZonedDateTime>) -> Option<Time> {
-    if input.contains('\n') {
-        return None;
-    }
+pub(super) fn weekday(word: &str) -> Option<i8> {
     const WEEKDAYS: [&str; 7] = [
         "Sundays",
         "Mondays",
@@ -98,512 +523,81 @@ fn parse_textual_date(input: &str, now: Option<&ZonedDateTime>) -> Option<Time> 
         "Fridays",
         "Saturdays",
     ];
-    let name_index = |word: &str, names: &[&str]| {
-        (word.len() >= 3)
-            .then(|| {
-                names.iter().position(|name| {
-                    name.get(..word.len())
-                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(word))
-                })
-            })
-            .flatten()
-    };
-    let mut words = input
-        .split(|c: char| c.is_ascii_whitespace() || c == ',')
-        .map(|word| {
-            let name = word.trim_end_matches('.');
-            if name.bytes().all(|byte| byte.is_ascii_alphabetic()) {
-                name
-            } else {
-                word
-            }
-        })
-        .filter(|word| {
-            !word.is_empty()
-                && (!word.bytes().all(|byte| byte.is_ascii_alphabetic())
-                    || month_name(word).is_some()
-                    || name_index(word, &WEEKDAYS).is_some()
-                    || named_timezone_hours(word).is_some()
-                    || super::relative::meridian(word).is_some())
-        });
-    let mut first = words.next()?;
-    if name_index(first, &WEEKDAYS).is_some() {
-        // Like Git, ignore even a weekday that disagrees with the calendar date.
-        first = words.next()?;
-    }
-    let second = words.next()?;
-    let (month, day, first_field) = if let Some(month) = month_name(first) {
-        if second.contains(':') || (second.len() == 4 && second.bytes().all(|byte| byte.is_ascii_digit())) {
-            (month, None, Some(second))
-        } else {
-            (month, Some(second), None)
-        }
-    } else {
-        (month_name(second)?, Some(first), None)
-    };
-    let day: i64 = if let Some(day) = day {
-        let digits = day.bytes().take_while(u8::is_ascii_digit).count();
-        if !(1..=2).contains(&digits) {
-            return None;
-        }
-        let suffix = &day[digits..];
-        if !suffix.is_empty() && !["st", "nd", "rd", "th"].iter().any(|s| suffix.eq_ignore_ascii_case(s)) {
-            return None;
-        }
-        let day = day[..digits].parse().ok()?;
-        if !(1..=31).contains(&day) {
-            return None;
-        }
-        day
-    } else {
-        // Default to the named month's first day instead of normalizing Git's unset -1 sentinel.
-        1
-    };
-    let (mut year, mut clock, mut offset) = (None, None, None);
-    let mut meridian = None;
-    for word in first_field.into_iter().chain(words) {
-        if word.starts_with(['+', '-']) {
-            if offset.replace(parse_textual_offset(word)?).is_some() {
-                return None;
-            }
-        } else if let Some(hours) = named_timezone_hours(word) {
-            if offset.replace(hours * 3600).is_some() {
-                return None;
-            }
-        } else if let Some(is_pm) = super::relative::meridian(word) {
-            if clock.is_some() {
-                meridian = Some(is_pm);
-            }
-        } else if word.contains(':') {
-            let word = if let Some(start) = word.bytes().position(|byte| byte.is_ascii_alphabetic())
-                && let Some(hours) = named_timezone_hours(&word[start..])
-            {
-                if offset.replace(hours * 3600).is_some() {
-                    return None;
-                }
-                &word[..start]
-            } else {
-                word
-            };
-            if clock.replace(word).is_some() {
-                return None;
-            }
-        } else {
-            if !word.bytes().all(|byte| byte.is_ascii_digit()) {
-                return None;
-            }
-            // Use a complete two-digit pivot and preserve literal four-digit years.
-            let value = match (word.len(), word.parse::<i16>().ok()?) {
-                (4, year @ 0..=9999) => year,
-                (2, year @ 0..=69) => year + 2000,
-                (2, year @ 70..=99) => year + 1900,
-                _ => return None,
-            };
-            if year.replace(value).is_some() {
-                return None;
-            }
-        }
-    }
-    let (year, clock) = (year?, clock?);
-    let attached_meridian = clock
-        .get(clock.len().saturating_sub(2)..)
-        .and_then(super::relative::meridian);
-    let clock = if attached_meridian.is_some() {
-        &clock[..clock.len() - 2]
-    } else {
-        clock
-    };
-    let clock = match clock.split_once('.') {
-        Some((clock, fraction)) if !fraction.is_empty() && fraction.bytes().all(|byte| byte.is_ascii_digit()) => clock,
-        Some(_) => return None,
-        None => clock,
-    };
-    // Require a colon clock. Bare numbers follow different guessing rules in Git.
-    let mut components = clock.split(':').map(|part| {
-        (!part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
-            .then(|| part.parse::<i64>().ok())
-            .flatten()
-    });
-    let mut hour = components.next()??;
-    let minute = components.next()??;
-    let second = components.next().unwrap_or(Some(0))?;
-    if components.next().is_some()
-        || hour > 24
-        || minute > 59
-        || second > 59
-        || (hour == 24 && (minute != 0 || second != 0))
+    (word.len() >= 3)
+        .then(|| WEEKDAYS.iter().position(|name| name_prefix(word, name)))
+        .flatten()
+        .map(|index| index as i8)
+}
+
+fn named_offset(word: &str) -> Option<Offset> {
+    // Preserve Git's prefix order and also accept RFC 2822's UT.
+    const ZONES: &[(&str, i8)] = &[
+        ("IDLW", -12),
+        ("NT", -11),
+        ("CAT", -10),
+        ("HST", -10),
+        ("HDT", -9),
+        ("YST", -9),
+        ("YDT", -8),
+        ("PST", -8),
+        ("PDT", -7),
+        ("MST", -7),
+        ("MDT", -6),
+        ("CST", -6),
+        ("CDT", -5),
+        ("EST", -5),
+        ("EDT", -4),
+        ("AST", -3),
+        ("ADT", -2),
+        ("WAT", -1),
+        ("GMT", 0),
+        ("UTC", 0),
+        ("UT", 0),
+        ("Z", 0),
+        ("WET", 0),
+        ("BST", 1),
+        ("CET", 1),
+        ("MET", 1),
+        ("MEWT", 1),
+        ("MEST", 2),
+        ("CEST", 2),
+        ("MESZ", 2),
+        ("FWT", 1),
+        ("FST", 2),
+        ("EET", 2),
+        ("EEST", 3),
+        ("WAST", 7),
+        ("WADT", 8),
+        ("CCT", 8),
+        ("JST", 9),
+        ("EAST", 10),
+        ("EADT", 11),
+        ("GST", 10),
+        ("NZT", 12),
+        ("NZST", 12),
+        ("NZDT", 13),
+        ("IDLE", 12),
+    ];
+    ZONES
+        .iter()
+        .find(|(name, _)| (word.len() >= 3 || word.len() == name.len()) && name_prefix(word, name))
+        .map(|(_, hours)| Offset::constant(*hours))
+}
+
+pub(super) fn parse_offset(value: &str) -> Result<Offset> {
+    if !value
+        .strip_prefix(['+', '-'])
+        .is_some_and(|digits| digits.bytes().all(|b| b.is_ascii_digit() || b == b':'))
     {
-        return None;
+        bail!(validation("Invalid timezone offset"));
     }
-    if let Some(is_pm) = meridian.or(attached_meridian) {
-        if !(1..=12).contains(&hour) {
-            return None;
-        }
-        hour = hour % 12 + if is_pm { 12 } else { 0 };
-    }
-
-    // Validate the calendar date; only ISO's end-of-day 24:00 may roll over.
-    let datetime = Date::new(year, month, day as i8)
-        .ok()?
-        .at(0, 0, 0, 0)
-        .checked_add(SignedDuration::from_secs(hour * 3600 + minute * 60 + second))
-        .ok()?;
-    let zone = match offset {
-        Some(offset) => jiff::tz::Offset::from_seconds(offset).ok()?.to_time_zone(),
-        None => now.map_or(jiff::tz::TimeZone::UTC, |now| now.time_zone().clone()),
+    let format = match value.len() {
+        3 => "%:::z",
+        _ if value.contains(':') => "%:z",
+        _ => "%z",
     };
-    let zoned = datetime.to_zoned_datetime(zone).ok()?;
-    // In a spring gap, preserve the offset inferred from the supplied clock, as Git does.
-    let offset = i64::from(zoned.offset().seconds()) + datetime.duration_since(zoned.datetime()).as_secs();
-    let offset = i32::try_from(offset).ok()?;
-    Some(Time::new(zoned.timestamp().as_second(), offset))
-}
-
-fn parse_textual_offset(zone: &str) -> Option<i32> {
-    let digits = zone.strip_prefix(['+', '-'])?;
-    let valid = match digits.len() {
-        2 | 4 => digits.bytes().all(|byte| byte.is_ascii_digit()),
-        5 => {
-            digits.as_bytes()[2] == b':'
-                && digits
-                    .bytes()
-                    .enumerate()
-                    .all(|(index, byte)| index == 2 || byte.is_ascii_digit())
-        }
-        _ => false,
-    };
-    if !valid {
-        return None;
-    }
-    parse_flexible_offset(zone)
-}
-
-fn parse_numeric_date_with_clock(input: &str, now: Option<&ZonedDateTime>) -> Option<Time> {
-    let (date, rest) = input.trim().split_once(char::is_whitespace)?;
-    let date = parse_numeric_date(date)?;
-    parse_flexible_iso8601(&format!("{date} {rest}"), now)
-}
-
-/// Parse a dotted or slashed calendar date using Git's separator-dependent month/day preference.
-pub(super) fn parse_numeric_date(date: &str) -> Option<Date> {
-    let (first, _) = date.split_once(['.', '/'])?;
-    let (_, last) = date.rsplit_once(['.', '/'])?;
-    if date.contains(char::is_whitespace) {
-        return None;
-    }
-    let formats = match (date.contains('/'), first.len() == 4, last.len() == 4) {
-        (true, true, _) => Some(["%Y/%m/%d", "%Y/%d/%m"]),
-        (false, true, _) => Some(["%Y.%m.%d", "%Y.%d.%m"]),
-        (true, false, true) => Some(["%m/%d/%Y", "%d/%m/%Y"]),
-        (false, false, true) => Some(["%d.%m.%Y", "%m.%d.%Y"]),
-        _ => None,
-    };
-    // Preserve literal four-digit years, including Jiff's wider range, before expanding short years.
-    match formats {
-        Some(formats) => formats.iter().find_map(|fmt| Date::strptime(fmt, date).ok()),
-        None => parse_numeric_date_with_short_year(date),
-    }
-}
-
-fn parse_numeric_date_with_short_year(date: &str) -> Option<Date> {
-    let separator = if date.contains('/') { b'/' } else { b'.' };
-    if !date.bytes().all(|byte| byte.is_ascii_digit() || byte == separator) {
-        return None;
-    }
-    let mut fields = date.split(char::from(separator)).map(str::parse::<i16>);
-    let first = fields.next()?.ok()?;
-    let second = fields.next()?.ok()?;
-    let third = fields.next()?.ok()?;
-    if fields.next().is_some() {
-        return None;
-    }
-
-    let (year, month, day) = if first > 31 {
-        (first, second, third)
-    } else if separator == b'/' {
-        (third, first, second)
-    } else {
-        (third, second, first)
-    };
-    // A complete consistent pivot avoids Git's unexplained gap at 38..=70.
-    let year = match year {
-        0..=69 => year + 2000,
-        70..=99 => year + 1900,
-        _ => return None,
-    };
-    let candidate = |month: i16, day: i16| Date::new(year, month.try_into().ok()?, day.try_into().ok()?).ok();
-    candidate(month, day).or_else(|| candidate(day, month))
-}
-
-/// Parse compact ISO8601 formats:
-/// - `20080214T203045` (compact time)
-/// - `20080214T20:30:45` (normal time)
-/// - `20080214T2030` (hours and minutes only)
-/// - `20080214T20` (hours only)
-/// - With optional subsecond precision (ignored)
-/// - With optional timezone
-fn parse_compact_iso8601(input: &str, now: Option<&ZonedDateTime>) -> Option<Time> {
-    let input = input.trim();
-
-    // Must have T separator and start with 8 digits for YYYYMMDD
-    let t_pos = input.find('T')?;
-    if t_pos != 8 {
-        return None;
-    }
-
-    let date_part = &input.get(..8)?;
-    // Verify date part is ASCII (valid date chars are all ASCII)
-    if !date_part.is_ascii() {
-        return None;
-    }
-    // Parse YYYYMMDD
-    let year: i32 = date_part[0..4].parse().ok()?;
-    let month: i32 = date_part[4..6].parse().ok()?;
-    let day: i32 = date_part[6..8].parse().ok()?;
-
-    // Parse time part - may have colons or not, may have subseconds, may have timezone
-    let rest = &input.get(9..)?; // after T
-    let (time_str, offset_str) = split_time_and_offset(rest);
-
-    let time_str = time_str.trim();
-    let (time_str, fraction) = time_str
-        .split_once('.')
-        .map_or((time_str, None), |(clock, fraction)| (clock, Some(fraction)));
-
-    // Parse time - could be HH:MM:SS, HHMMSS, HH:MM, HHMM, or HH
-    let time = parse_time_component(time_str, fraction)?;
-
-    // Construct the datetime
-    new_time(year, month, day, time, offset_str, now)
-}
-
-/// Parse ISO8601 with flexible timezone (Z suffix, 2-digit offset, colon-separated offset)
-/// and optional subsecond precision
-fn parse_flexible_iso8601(input: &str, now: Option<&ZonedDateTime>) -> Option<Time> {
-    let input = input.trim();
-
-    // Check if this looks like ISO8601 (YYYY-MM-DD format)
-    let date_part = &input.get(..10)?;
-    // Verify date part is ASCII (valid date chars are all ASCII)
-    if !date_part.is_ascii() {
-        return None;
-    }
-    if date_part.chars().nth(4)? != '-' || date_part.chars().nth(7)? != '-' {
-        return None;
-    }
-
-    // Parse the date
-    let year: i32 = date_part[0..4].parse().ok()?;
-    let month: i32 = date_part[5..7].parse().ok()?;
-    let day: i32 = date_part[8..10].parse().ok()?;
-
-    // Rest after date
-    let rest = &input.get(10..)?;
-    if rest.is_empty() {
-        return None;
-    }
-
-    // Skip T or space separator
-    let rest = if rest.starts_with('T') || rest.starts_with(' ') {
-        &rest[1..]
-    } else {
-        return None;
-    };
-
-    // Split into time and offset
-    let (time_str, offset_str) = split_time_and_offset(rest);
-
-    let (time_str, fraction) = match time_str.trim().split_once('.') {
-        Some((clock, fraction)) if !fraction.is_empty() && fraction.bytes().all(|byte| byte.is_ascii_digit()) => {
-            (clock, Some(fraction))
-        }
-        Some(_) => return None,
-        None => (time_str, None),
-    };
-
-    // Parse time HH:MM:SS
-    let time = parse_time_component(time_str, fraction)?;
-
-    // Construct the datetime
-    new_time(year, month, day, time, offset_str, now)
-}
-
-fn new_time(
-    year: i32,
-    month: i32,
-    day: i32,
-    (hour, minute, second): (u32, u32, u32),
-    offset: &str,
-    now: Option<&ZonedDateTime>,
-) -> Option<Time> {
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-        return None;
-    }
-    let date = jiff::civil::Date::new(year as i16, month as i8, day as i8).ok()?;
-    let datetime = if hour == 24 {
-        date.tomorrow().ok()?.at(0, 0, 0, 0)
-    } else {
-        date.at(hour as i8, minute as i8, second as i8, 0)
-    };
-    let zone = if offset.is_empty() {
-        now.map_or(jiff::tz::TimeZone::UTC, |now| now.time_zone().clone())
-    } else {
-        jiff::tz::Offset::from_seconds(parse_flexible_offset(offset)?)
-            .ok()?
-            .to_time_zone()
-    };
-    let zoned = datetime.to_zoned_datetime(zone).ok()?;
-    // Preserve the requested clock's inferred offset through a DST gap, like textual dates.
-    let offset = i64::from(zoned.offset().seconds()) + datetime.duration_since(zoned.datetime()).as_secs();
-    let offset = i32::try_from(offset).ok()?;
-    Some(Time::new(zoned.timestamp().as_second(), offset))
-}
-
-/// Split time string into time component and offset component
-fn split_time_and_offset(input: &str) -> (&str, &str) {
-    // Look for offset indicators: Z, +, - (but - after digits could be in time)
-    // The offset is at the end, after the time
-    let input = input.trim();
-
-    // Check for Z suffix
-    if let Some(stripped) = input.strip_suffix('Z') {
-        return (stripped, "Z");
-    }
-
-    // Look for + or - that indicates timezone (not part of time)
-    // The time never contains a sign, so an offset starts no earlier than after `HH`.
-    let mut offset_start = None;
-    for (i, c) in input.char_indices().rev() {
-        if (c == '+' || c == '-') && i >= 2 {
-            // Check if this looks like an offset (followed by digits)
-            let after = &input[i + 1..];
-            if after.chars().next().is_some_and(|c| c.is_ascii_digit()) {
-                offset_start = Some(i);
-                break;
-            }
-        }
-    }
-
-    // Also handle space-separated offset
-    if let Some(space_pos) = input.rfind(' ')
-        && space_pos > 5
-    {
-        let potential_offset = input[space_pos + 1..].trim();
-        if potential_offset.starts_with('+') || potential_offset.starts_with('-') || potential_offset == "Z" {
-            return (&input[..space_pos], potential_offset);
-        }
-    }
-
-    if let Some(pos) = offset_start {
-        (&input[..pos], &input[pos..])
-    } else {
-        (input, "")
-    }
-}
-
-/// Parse time component: HH:MM:SS, HHMMSS, HH:MM, HHMM, or HH
-fn parse_time_component(time: &str, fraction: Option<&str>) -> Option<(u32, u32, u32)> {
-    let time = time.trim();
-
-    // Time components must be ASCII
-    if !time.is_ascii() {
-        return None;
-    }
-
-    let (hour, minute, second) = if time.contains(':') {
-        // Colon-separated: HH:MM:SS or HH:MM
-        let parts: Vec<&str> = time.split(':').collect();
-        if !(2..=3).contains(&parts.len()) {
-            return None;
-        }
-        let hour: u32 = parts.first()?.parse().ok()?;
-        let minute: u32 = parts.get(1).unwrap_or(&"0").parse().ok()?;
-        let second: u32 = parts.get(2).unwrap_or(&"0").parse().ok()?;
-        Some((hour, minute, second))
-    } else {
-        // Compact: HHMMSS, HHMM, or HH
-        match time.len() {
-            2 => {
-                let hour: u32 = time.parse().ok()?;
-                Some((hour, 0, 0))
-            }
-            4 => {
-                let hour: u32 = time[0..2].parse().ok()?;
-                let minute: u32 = time[2..4].parse().ok()?;
-                Some((hour, minute, 0))
-            }
-            6 => {
-                let hour: u32 = time[0..2].parse().ok()?;
-                let minute: u32 = time[2..4].parse().ok()?;
-                let second: u32 = time[4..6].parse().ok()?;
-                Some((hour, minute, second))
-            }
-            _ => None,
-        }
-    }?;
-    if hour > 24 || minute > 59 || second > 59 {
-        return None;
-    }
-    if hour == 24
-        && (minute != 0
-            || second != 0
-            || !time.bytes().all(|byte| byte.is_ascii_digit() || byte == b':')
-            || fraction.is_some_and(|fraction| fraction.is_empty() || !fraction.bytes().all(|byte| byte == b'0')))
-    {
-        return None;
-    }
-    (hour, minute, second).into()
-}
-
-/// Parse flexible timezone offset:
-/// - Empty or missing: +0000
-/// - Z: +0000
-/// - +/-HH: +/-HH00
-/// - +/-HHMM: +/-HHMM
-/// - +/-HH:MM: +/-HHMM
-fn parse_flexible_offset(offset: &str) -> Option<i32> {
-    let offset = offset.trim();
-
-    if offset.is_empty() {
-        return Some(0);
-    }
-
-    // Offset must be ASCII
-    if !offset.is_ascii() {
-        return None;
-    }
-
-    if offset == "Z" {
-        return Some(0);
-    }
-
-    let (sign, rest) = if let Some(stripped) = offset.strip_prefix('+') {
-        (1, stripped)
-    } else {
-        let stripped = offset.strip_prefix('-')?;
-        (-1, stripped)
-    };
-
-    // Remove colon if present
-    let rest = rest.replace(':', "");
-    let (hours, minutes) = match rest.len() {
-        2 => {
-            // HH format
-            let hours: i32 = rest.parse().ok()?;
-            (hours, 0)
-        }
-        4 => {
-            // HHMM format
-            let hours: i32 = rest[0..2].parse().ok()?;
-            let minutes: i32 = rest[2..4].parse().ok()?;
-            (hours, minutes)
-        }
-        _ => return None,
-    };
-
-    if hours > 23 || minutes > 59 {
-        return None;
-    }
-
-    Some(sign * (hours * 3600 + minutes * 60))
+    strtime::parse(format, value)
+        .or_raise(|| validation("Invalid timezone offset"))?
+        .offset()
+        .ok_or_raise(|| validation("Missing timezone offset"))
 }

@@ -2,6 +2,53 @@ use gix_date::Time;
 use gix_testtools::TestResult;
 
 #[test]
+fn absolute_tokens_follow_gits_component_and_offset_rules() -> TestResult {
+    for (input, seconds, offset) in [
+        ("20:30:45 14 Feb 2008 -0500", 1_203_039_045, -18_000),
+        ("20:30:45 -0500 02/14/2008", 1_203_039_045, -18_000),
+        ("2008-02-14 +0530 20:30:45", 1_203_001_245, 19_800),
+        ("14 Thursday Feb 2008 20:30:45 -0500", 1_203_039_045, -18_000),
+        ("20080214 203045 -0400", 1_203_035_445, -14_400),
+        ("20080214 20:30:45 -0400", 1_203_035_445, -14_400),
+        ("2008-02-14 2030-0400", 1_203_035_400, -14_400),
+        ("2008-02-14 11am +0200", 1_202_979_600, 7_200),
+        ("2008-2-4 2:3:4 -0500", 1_202_108_584, -18_000),
+        ("14Feb 2008 20:30:45 -0500", 1_203_039_045, -18_000),
+        ("February14 2008 20:30:45 +0000", 1_203_021_045, 0),
+        ("2008-02-14 20:30:45 MES", 1_203_013_845, 7_200),
+        ("2008-02-14 20:30:45 CEST GST", 1_203_013_845, 7_200),
+        ("2008-02-14 20:30:45 CET +0300", 1_203_010_245, 10_800),
+        ("2008-02-14 20:30:45 +0300 CET", 1_203_010_245, 10_800),
+        ("1234567890 CET", 1_234_567_890, 3_600),
+        ("1234567890 -05", 1_234_567_890, -18_000),
+        ("1234567890 0500", 1_234_567_890, 18_000),
+    ] {
+        assert_eq!(
+            gix_date::parse(input, None)?,
+            Time::new(seconds, offset),
+            "{input}: component order and timezone spelling retain Git's instant and offset"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn complete_dates_keep_their_offset_before_relative_fallback() -> TestResult {
+    let now: gix_date::ZonedDateTime = "2009-08-30T19:20:00[UTC]".parse()?;
+    for input in [
+        "2008-02-14 20:30:45 -0500 1 day ago",
+        "14 Feb 2008 20:30:45 -0500 today",
+    ] {
+        assert_eq!(
+            gix_date::parse(input, Some(now.clone()))?,
+            Time::new(1_203_039_045, -18_000),
+            "{input}: the complete date and clock have precedence over fallback expressions"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn time_without_offset_defaults_to_utc_without_reference() -> TestResult {
     let time = gix_date::parse("1979-02-26 18:30:00", None)?;
     assert_eq!(time.offset, 0, "without a reference timezone, dates default to UTC");
@@ -209,11 +256,29 @@ fn named_zones_can_touch_a_clock() -> TestResult {
             "a zone attached to a complete clock has the same meaning as a separated zone"
         );
     }
-    assert_eq!(
-        gix_date::parse("Thu, 14 Feb 2008 20:30:45 UT", None)?,
-        Time::new(1_203_021_045, 0),
-        "RFC 2822 still recognizes its standard UT designator"
-    );
+    let now: gix_date::ZonedDateTime = "2009-08-30T19:20:00[America/New_York]".parse()?;
+    for input in ["Thu, 14 Feb 2008 20:30:45 UT", "February 14 2008 20:30:45 UT"] {
+        assert_eq!(
+            gix_date::parse(input, Some(now.clone()))?,
+            Time::new(1_203_021_045, 0),
+            "{input}: the RFC 2822 designator UT means UTC in either layout"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn textual_date_comments_do_not_supply_calendar_fields() -> TestResult {
+    for input in [
+        "Thu, 14 Feb 2008 20:30:45 -0500 (April)",
+        "Thu, 14 Feb (comment (April)) 2008 20:30:45 -0500",
+    ] {
+        assert_eq!(
+            gix_date::parse(input, None)?,
+            Time::new(1_203_039_045, -18_000),
+            "{input}: a comment cannot change the date"
+        );
+    }
     Ok(())
 }
 
@@ -456,11 +521,6 @@ mod textual_dates {
     #[test]
     fn local_textual_dates_preserve_the_inferred_offset() -> gix_testtools::TestResult {
         let now: jiff::ZonedDateTime = "2024-01-15T10:00:00[America/New_York]".parse()?;
-        assert_eq!(
-            gix_date::parse("February 14 2008 20:30:45 UT", Some(now.clone()))?,
-            Time::new(1_203_039_045, -18000),
-            "UT is filler in Git's flexible grammar, rather than a named timezone"
-        );
         let time = gix_date::parse("March 10 2024 02:30:00", Some(now))?;
         assert_eq!(
             time,
@@ -624,7 +684,6 @@ mod textual_dates {
             "February 14 2008 20:30:45.123. -0500",
             "Fe 14 2008 20:30:45 +0000",
             "Februbbish 14 2008 20:30:45 +0000",
-            "February14 2008 20:30:45 +0000",
             "14-Feb-2008 20:30:45 +0000",
             "Feb-14-2008 20:30:45 +0000",
             "February 14 20:30:45 +0000",

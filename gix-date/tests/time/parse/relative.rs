@@ -8,6 +8,44 @@ fn utc(time: SystemTime) -> ZonedDateTime {
 }
 
 #[test]
+fn numeric_calendar_fields_compose_with_relative_clocks_and_counts() -> gix_error::TestResult {
+    let now: ZonedDateTime = "2009-08-30T19:20:00[UTC]".parse()?;
+    for (input, expected) in [
+        ("6/5", "2009-06-05 19:20:00 +0000"),
+        ("5.6", "2009-06-05 19:20:00 +0000"),
+        ("14/02", "2009-02-14 19:20:00 +0000"),
+        ("10/1", "2009-01-10 19:20:00 +0000"),
+        ("12/22", "2008-12-22 19:20:00 +0000"),
+        ("2008-02", "2008-08-02 19:20:00 +0000"),
+        ("5 2008 June 5pm", "2008-06-05 17:00:00 +0000"),
+        ("2008-02-14 11am", "2008-02-14 11:00:00 +0000"),
+        ("2008-02-14 noon", "2008-02-14 12:00:00 +0000"),
+        ("2008-02-14 2 days ago", "2008-02-12 19:20:00 +0000"),
+        ("2008-02-14 12:34:56.3 days ago", "2008-02-11 12:34:56 +0000"),
+        ("20080214T123456.3 days ago", "2008-02-11 12:34:56 +0000"),
+        ("3:00 -0500", "2009-08-30 03:00:00 +0000"),
+    ] {
+        assert_eq!(
+            gix_date::parse(input, Some(now.clone()))?,
+            gix_date::parse(expected, None)?,
+            "{input}: relative parsing uses complete numeric fields and the same component boundaries"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn seconds_followed_by_a_unit_are_counts_even_at_the_epoch_threshold() -> gix_error::TestResult {
+    let now: ZonedDateTime = "2009-08-30T19:20:00[UTC]".parse()?;
+    assert_eq!(
+        gix_date::parse("100000000 seconds ago", Some(now))?,
+        gix_date::Time::new(1_151_660_000, 0),
+        "a unit makes the number a duration regardless of its size"
+    );
+    Ok(())
+}
+
+#[test]
 fn normalization_preserves_the_requested_local_clock() -> gix_testtools::TestResult {
     // Intentional difference: Git carries now's DST flag into the pre-transition clock,
     // producing March 9 at 23:00. March 10 midnight is 1710046800 with the actual -0500 offset.
@@ -82,6 +120,8 @@ fn annotated_iso_dates_do_not_reach_relative_guessing() -> gix_testtools::TestRe
         "2008-02-14t20:30:45-0500 (EST)",
         "2008-02-14, 20:30:45 -0500 (EST)",
         "2008-02-14 25:30:45 -0500",
+        "2008-02-14Tmissing",
+        "20080214Tmissing",
     ] {
         for reference in [None, Some(now.clone())] {
             assert!(

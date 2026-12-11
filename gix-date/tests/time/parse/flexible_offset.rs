@@ -1,6 +1,21 @@
 use gix_date::Time;
 
 #[test]
+fn malformed_numeric_offsets_cannot_turn_into_local_or_unsigned_zones() -> gix_error::TestResult {
+    let now: gix_date::ZonedDateTime = "2025-07-15T10:00:00[America/New_York]".parse()?;
+    for offset in ["-5", "-5:", "-:30", "--0500", "+-0500", "- 0500", "+05::00", "+0260"] {
+        let input = format!("2008-02-14 20:30:45 {offset}");
+        for reference in [None, Some(now.clone())] {
+            assert!(
+                gix_date::parse(&input, reference).is_err(),
+                "{input}: the offset has invalid syntax"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn timezone_inference_preserves_jiffs_timestamp_range() -> gix_error::TestResult {
     let inputs = [
         "12/31/9999 00:00:00",

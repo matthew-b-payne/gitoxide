@@ -1,3 +1,5 @@
+use gix_error::{Result, bail, validation};
+
 use crate::{SecondsSinceUnixEpoch, Time};
 
 /// Strictly parse the raw commit header format like `1745582210 +0200`.
@@ -16,7 +18,7 @@ use crate::{SecondsSinceUnixEpoch, Time};
 ///
 /// The goal is to only accept inputs that _unambiguously_ look like
 /// git's raw date format.
-pub fn parse_raw(input: &str) -> Option<Time> {
+pub(super) fn parse_raw(input: &str) -> Option<Result<Time>> {
     let mut split = input.split_whitespace();
     let seconds = split.next()?.parse::<SecondsSinceUnixEpoch>().ok()?;
     let offset_str = split.next()?;
@@ -27,23 +29,16 @@ pub fn parse_raw(input: &str) -> Option<Time> {
     if (offset_len != 5 && offset_len != 7) || !offset_str.as_bytes()[1..].iter().all(u8::is_ascii_digit) {
         return None;
     }
-    let sign: i32 = match offset_str.get(..1)? {
-        "-" => Some(-1),
-        "+" => Some(1),
-        _ => None,
-    }?;
-    let hours: u8 = offset_str.get(1..3)?.parse().ok()?;
-    let minutes: u8 = offset_str.get(3..5)?.parse().ok()?;
-    let offset_seconds: u8 = if offset_len == 7 {
-        offset_str.get(5..7)?.parse().ok()?
-    } else {
-        0
-    };
-    if hours > 23 || minutes > 59 || offset_seconds != 0 {
+    if !offset_str.starts_with(['+', '-']) {
         return None;
     }
-    let offset: i32 = sign * ((hours as i32) * 3600 + (minutes as i32) * 60);
-    Time { seconds, offset }.into()
+    Some(super::git::parse_offset(offset_str).and_then(|offset| {
+        let offset = offset.seconds();
+        if offset.abs() >= 24 * 3600 || offset % 60 != 0 {
+            bail!(validation("Raw date offsets require hours below 24 and whole minutes"));
+        }
+        Ok(Time::new(seconds, offset))
+    }))
 }
 
 #[cfg(test)]
@@ -63,7 +58,7 @@ mod tests {
             ("\n-0\r\n-0000\n", 0, 0),
         ] {
             assert_eq!(
-                parse_raw(valid),
+                parse_raw(valid).and_then(Result::ok),
                 Some(Time {
                     seconds: expected_seconds,
                     offset: expected_offset
@@ -108,7 +103,7 @@ mod tests {
             ("1234567 -+1+1+0", "unsigned offset parsing rejects '+'"),
         ] {
             assert!(
-                parse_raw(bad_date_str).is_none(),
+                parse_raw(bad_date_str).and_then(Result::ok).is_none(),
                 "should fail: '{bad_date_str}': {message}"
             );
         }
