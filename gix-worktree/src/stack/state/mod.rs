@@ -24,6 +24,7 @@ pub struct Attributes {
     collection: gix_attributes::search::MetadataCollection,
     /// Where to read `.gitattributes` data from.
     source: attributes::Source,
+    index_only_paths: std::collections::BTreeSet<BString>,
 }
 
 /// State related to the exclusion of files, supporting static overrides and globals, along with a stack of dynamically read

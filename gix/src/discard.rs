@@ -177,7 +177,7 @@ impl Repository {
                     .or_raise(|| message("Could not reopen the object database for discard"))?,
                 &restore,
                 &remove,
-                repo.checkout_options(Source::IdMappingThenWorktree)?,
+                repo.checkout_options(Source::WorktreeThenIdMapping)?,
             )?;
             index
                 .write_to(
@@ -200,7 +200,10 @@ impl Repository {
                 for entry in outcome.entries() {
                     if !current
                         .binary_search_by(|item| item.entry.rela_path.cmp(&entry.rela_path))
-                        .is_ok_and(|pos| current[pos].skip.is_none() && current[pos].entry == *entry)
+                        .is_ok_and(|pos| {
+                            let current = &current[pos];
+                            current.skip.is_none() && current.entry == *entry
+                        })
                     {
                         bail!(validation(format!(
                             "Cleanup candidate {:?} changed during discard",

@@ -69,6 +69,42 @@ fn discard_uses_the_lock_and_target_of_a_symlinked_index() -> TestResult {
 }
 
 #[test]
+fn discard_uses_worktree_attributes_for_unselected_attribute_files() -> TestResult {
+    let fixture =
+        scripted_fixture_writable_with_args("discard.sh", ["worktree-attributes"], Creation::CopyFromReadOnly)?;
+    let root = fixture.path();
+    let repo = gix::open_opts(root, gix::open::Options::isolated())?;
+
+    repo.discard(&[
+        RestoreFromIndex("from-index.txt".into()),
+        RestoreFromHead("from-head.txt".into()),
+    ])?;
+
+    for name in ["from-index", "from-head"] {
+        let expected = fs::read(repo.git_dir().join(name))?;
+        assert!(
+            expected.ends_with(b"\r\n"),
+            "Git used the unstaged CRLF rule for {name}"
+        );
+        assert_eq!(
+            fs::read(root.join(format!("{name}.txt")))?,
+            expected,
+            "discard matches Git's worktree bytes"
+        );
+    }
+    repo.discard(&[
+        RestoreFromIndex(".gitattributes".into()),
+        RestoreFromIndex("from-index.txt".into()),
+    ])?;
+    assert_eq!(
+        fs::read(root.join("from-index.txt"))?,
+        b"staged\n",
+        "selected attributes apply the target rule for the batch"
+    );
+    Ok(())
+}
+
+#[test]
 fn keeps_racy_unselected_edits_visible_after_rewriting_the_index() -> TestResult {
     // Copying the fixture can change the file and index timestamps set by the script.
     let fixture = scripted_fixture_writable_with_args("discard.sh", ["racy-index"], Creation::Execute)?;
