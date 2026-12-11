@@ -183,6 +183,8 @@ impl Repository {
     ) -> Result<BTreeSet<BString>> {
         let index = self.index_path();
         let lock = gix_lock::acquire::lock_path(&index);
+        let resource = gix_lock::acquire::resolve_symlink(&index);
+        let target_lock = (resource != index).then(|| gix_lock::acquire::lock_path(&resource));
         let mut paths = BTreeSet::new();
         let real_git_dir = git_dir.canonicalize().ok();
         let mut protect = |path: &Path| {
@@ -192,7 +194,7 @@ impl Repository {
             }
             add_protected_path(&mut paths, real_workdir, path, precompose_unicode)
         };
-        for path in [&index, &lock] {
+        for path in [&index, &lock].into_iter().chain(target_lock.as_ref()) {
             let real_path = match path.canonicalize() {
                 Ok(path) => path,
                 Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
